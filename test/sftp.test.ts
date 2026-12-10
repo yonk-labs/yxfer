@@ -1,10 +1,11 @@
 /** Drives the real SFTP provider against an in-process SFTP server. */
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { open as openFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { app } from 'electron'
-import { utils } from 'ssh2'
+import { Client, utils } from 'ssh2'
 
 import { hostKeyStore } from '../src/main/hostkeys'
 import { sessions } from '../src/main/sessions'
@@ -135,7 +136,7 @@ export async function runSftpSuite(): Promise<number> {
   )
   s.check(
     'progress events fired during upload',
-    progressSeen.length > 5,
+    progressSeen.some((bytes) => bytes < bigPayload.length),
     `${progressSeen.length} events`
   )
 
@@ -191,6 +192,168 @@ export async function runSftpSuite(): Promise<number> {
     )
   )
 
+  s.section('Pipelining')
+  server.io.delayMs = 5
+  const finished = async (ids: string[]): Promise<boolean> =>
+    waitFor(() => ids.every((id) => transfers.list().some((t) => t.id === id && t.state === 'done')))
+  const pipelined = async (label: string, start: () => Promise<string[]>): Promise<void> => {
+    server.io.peak = 0
+    const ids = await start()
+    s.check(`${label} completes`, await finished(ids))
+    s.check(`${label} keeps many requests in flight`, server.io.peak > 8, `peak ${server.io.peak}`)
+    const t = transfers.list().find((x) => x.id === ids[0])
+    s.check(`${label} progress ends at the total`, t?.bytes === bigPayload.length, String(t?.bytes))
+  }
+  await pipelined('upload', () =>
+    transfers.upload(session.id, [join(localRoot, 'payload.bin')], '/incoming')
+  )
+  await pipelined('download', () =>
+    transfers.download(session.id, ['/incoming/payload.bin'], downloadRoot)
+  )
+  s.check(
+    'pipelined round trip is byte-identical',
+    readFileSync(join(downloadRoot, 'payload.bin')).equals(bigPayload)
+  )
+
+  s.section('Empty files')
+  writeFileSync(join(localRoot, 'empty'), '')
+  s.check(
+    'empty upload completes',
+    await finished(await transfers.upload(session.id, [join(localRoot, 'empty')], '/incoming'))
+  )
+  s.check(
+    'empty download completes',
+    await finished(await transfers.download(session.id, ['/incoming/empty'], downloadRoot))
+  )
+  s.check('empty file created locally', existsSync(join(downloadRoot, 'empty')))
+
+  s.section('Cancel mid-transfer')
+  server.io.delayMs = 20
+  const cancelMidway = async (
+    label: string,
+    start: () => Promise<string[]>,
+    sibling: () => Promise<string[]>
+  ): Promise<void> => {
+    const [id] = await start()
+    const other = await sibling()
+    const get = (): ReturnType<typeof transfers.list>[number] | undefined =>
+      transfers.list().find((t) => t.id === id)
+    await waitFor(() => (get()?.bytes ?? 0) > 0)
+    const before = get()
+    s.check(
+      `${label} is part way`,
+      before?.state === 'running' && before.bytes < before.total,
+      `${before?.state} ${before?.bytes}/${before?.total}`
+    )
+    transfers.cancel(id)
+    s.check(`${label} cancels`, await waitFor(() => get()?.state === 'canceled'))
+    s.check(`${label} leaves the other transfer running to completion`, await finished(other))
+    const requests = server.io.total
+    await new Promise((r) => setTimeout(r, 200))
+    s.check(`${label} sends nothing after cancel`, server.io.total === requests)
+    s.check(`${label} leaves the session usable`, (await provider.list('/')).length > 0)
+  }
+  await cancelMidway(
+    'cancelled upload',
+    () => transfers.upload(session.id, [join(localRoot, 'big2.bin')], '/incoming'),
+    () => transfers.upload(session.id, [join(localRoot, 'payload.bin')], '/')
+  )
+  writeFileSync(join(remoteRoot, 'big3.bin'), randomBytes(24 * 1024 * 1024))
+  await cancelMidway(
+    'cancelled download',
+    () => transfers.download(session.id, ['/big3.bin'], downloadRoot),
+    () => transfers.download(session.id, ['/payload.bin'], downloadRoot)
+  )
+  s.section('Connection lost mid-transfer')
+  const dropDuring = async (
+    label: string,
+    start: (p: ReturnType<typeof sessions.provider>, onProgress: () => void) => Promise<void>
+  ): Promise<void> => {
+    const doomed = await sessions.open(profile.id)
+    const p = sessions.provider(doomed.id)
+    let dropped = false
+    let outcome = 'hung'
+    void start(p, () => {
+      if (dropped) return
+      dropped = true
+      ;(p as unknown as { client: { _sock: { destroy(): void } } }).client._sock.destroy()
+    }).then(
+      () => (outcome = 'resolved'),
+      () => (outcome = 'rejected')
+    )
+    await waitFor(() => outcome !== 'hung', 5000)
+    s.check(`${label} fails instead of hanging`, outcome === 'rejected', outcome)
+    await sessions.close(doomed.id)
+  }
+  await dropDuring('upload on a lost connection', (p, onProgress) =>
+    p.upload(join(localRoot, 'big2.bin'), '/dropped.bin', { onProgress })
+  )
+  await dropDuring('download on a lost connection', (p, onProgress) =>
+    p.download('/big3.bin', join(downloadRoot, 'dropped.bin'), { onProgress })
+  )
+
+  s.section('Failure edges')
+  const outcomeOf = async (run: Promise<void>): Promise<string> => {
+    let outcome = 'hung'
+    void run.then(
+      () => (outcome = 'resolved'),
+      () => (outcome = 'rejected')
+    )
+    await waitFor(() => outcome !== 'hung', 3000)
+    return outcome
+  }
+  const drop = (p: unknown): void =>
+    (p as { client: { _sock: { destroy(): void } } }).client._sock.destroy()
+
+  // Lost while the local file is still being opened, before any chunk is sent.
+  for (const dir of ['upload', 'download'] as const) {
+    const doomed = await sessions.open(profile.id)
+    const p = sessions.provider(doomed.id)
+    const run =
+      dir === 'upload'
+        ? p.upload(join(localRoot, 'payload.bin'), '/early.bin')
+        : p.download('/big3.bin', join(downloadRoot, 'early.bin'))
+    drop(p)
+    const first = await outcomeOf(run)
+    s.check(`${dir} dropped at the start fails instead of hanging`, first === 'rejected', first)
+    const later = await outcomeOf(
+      dir === 'upload'
+        ? p.upload(join(localRoot, 'payload.bin'), '/later.bin')
+        : p.download('/big3.bin', join(downloadRoot, 'later.bin'))
+    )
+    s.check(`${dir} on a closed channel fails instead of hanging`, later === 'rejected', later)
+    await sessions.close(doomed.id)
+  }
+
+  server.io.delayMs = 60_000 // the server stops answering
+  const stalled = new AbortController()
+  const stuck = outcomeOf(
+    provider.download('/big3.bin', join(downloadRoot, 'stalled.bin'), { signal: stalled.signal })
+  )
+  await new Promise((r) => setTimeout(r, 300))
+  stalled.abort()
+  const cancelled = await stuck
+  s.check('cancel does not wait for a silent server', cancelled === 'rejected', cancelled)
+  s.check('a cancelled download leaves no partial file', !existsSync(join(downloadRoot, 'stalled.bin')))
+  server.io.delayMs = 0
+
+  const probe = await openFile(join(localRoot, 'notes.md'), 'r')
+  const handleProto = Object.getPrototypeOf(probe)
+  await probe.close()
+  const realWrite = handleProto.write
+  let shortened = false
+  handleProto.write = function (buf: Buffer, offset: number, length: number, position: number) {
+    const short = !shortened && length > 1
+    shortened = true
+    return realWrite.call(this, buf, offset, short ? length >> 1 : length, position)
+  }
+  await provider.download('/payload.bin', join(downloadRoot, 'short.bin'))
+  handleProto.write = realWrite
+  s.check(
+    'a short local write is completed',
+    shortened && readFileSync(join(downloadRoot, 'short.bin')).equals(bigPayload)
+  )
+
   s.section('Deletion')
   await provider.remove('/incoming/nested', true)
   s.check('recursive remove', !existsSync(join(remoteRoot, 'incoming', 'nested')))
@@ -222,7 +385,15 @@ export async function runSftpSuite(): Promise<number> {
   s.section('Reconnect')
   await sessions.close(session.id)
   s.check('session list empty after close', sessions.list().length === 0)
+  const setNoDelay = Client.prototype.setNoDelay
+  let noDelay: boolean | undefined
+  Client.prototype.setNoDelay = function (this: Client, on?: boolean) {
+    noDelay = on
+    return setNoDelay.call(this, on)
+  }
   const again = await sessions.open(profile.id)
+  Client.prototype.setNoDelay = setNoDelay
+  s.check('Nagle is disabled on the SSH socket', noDelay === true)
   s.check('reconnects successfully', Boolean(again.id))
   s.check(
     'remembered last path restored',

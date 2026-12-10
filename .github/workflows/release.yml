@@ -46,6 +46,9 @@ jobs:
       - name: Test
         # The suites drive a real Electron main process, so Linux needs a display.
         run: ${{ matrix.os == 'ubuntu-latest' && 'xvfb-run --auto-servernum npm test' || 'npm test' }}
+        env:
+          # Ubuntu runners block the sandbox helper npm installs (not root-owned).
+          ELECTRON_DISABLE_SANDBOX: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
 
       - name: Build installers
         run: node scripts/build-installers.mjs ${{ matrix.platform }}
@@ -56,7 +59,6 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
           WIN_CSC_LINK: ${{ secrets.WIN_CERT_P12_BASE64 }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: actions/upload-artifact@v4
         with:

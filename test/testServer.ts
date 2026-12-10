@@ -23,11 +23,24 @@ const { OPEN_MODE, STATUS_CODE } = utils.sftp
 
 export interface TestServer {
   port: number
+  /** READ/WRITE pacing: `delayMs` stands in for round-trip latency. */
+  io: { delayMs: number; inFlight: number; peak: number; total: number }
   close: () => Promise<void>
 }
 
 export function startServer(root: string): Promise<TestServer> {
   const hostKey = utils.generateKeyPairSync('ed25519').private
+
+  const io = { delayMs: 0, inFlight: 0, peak: 0, total: 0 }
+  /** Counts a data request and holds its reply for `delayMs`. */
+  const paced = (reply: () => void): void => {
+    io.total++
+    io.peak = Math.max(io.peak, ++io.inFlight)
+    setTimeout(() => {
+      io.inFlight--
+      reply()
+    }, io.delayMs)
+  }
 
   /** Maps a client-visible path onto the sandbox root. */
   const real = (p: string): string => {
@@ -49,7 +62,10 @@ export function startServer(root: string): Promise<TestServer> {
     })
 
     client.on('ready', () => {
-      client.on('session', (accept) => {
+      // One channel per connection, like a server with `MaxSessions 1`.
+      let channels = 0
+      client.on('session', (accept, reject) => {
+        if (channels++) return reject()
         const session = accept()
         session.on('sftp', (acceptSftp) => {
           const sftp = acceptSftp()
@@ -161,19 +177,25 @@ export function startServer(root: string): Promise<TestServer> {
           sftp.on('READ', (reqid, h, offset, length) => {
             const entry = getHandle(h)
             if (entry?.fd === undefined) return sftp.status(reqid, STATUS_CODE.FAILURE)
-            const buf = Buffer.alloc(length)
-            fsRead(entry.fd, buf, 0, length, offset, (err, read) => {
-              if (err) return sftp.status(reqid, STATUS_CODE.FAILURE)
-              if (read === 0) return sftp.status(reqid, STATUS_CODE.EOF)
-              sftp.data(reqid, buf.subarray(0, read))
+            const fd = entry.fd
+            paced(() => {
+              const buf = Buffer.alloc(length)
+              fsRead(fd, buf, 0, length, offset, (err, read) => {
+                if (err) return sftp.status(reqid, STATUS_CODE.FAILURE)
+                if (read === 0) return sftp.status(reqid, STATUS_CODE.EOF)
+                sftp.data(reqid, buf.subarray(0, read))
+              })
             })
           })
 
           sftp.on('WRITE', (reqid, h, offset, data) => {
             const entry = getHandle(h)
             if (entry?.fd === undefined) return sftp.status(reqid, STATUS_CODE.FAILURE)
-            fsWrite(entry.fd, data, 0, data.length, offset, (err) => {
-              sftp.status(reqid, err ? STATUS_CODE.FAILURE : STATUS_CODE.OK)
+            const fd = entry.fd
+            paced(() => {
+              fsWrite(fd, data, 0, data.length, offset, (err) => {
+                sftp.status(reqid, err ? STATUS_CODE.FAILURE : STATUS_CODE.OK)
+              })
             })
           })
 
@@ -215,6 +237,7 @@ export function startServer(root: string): Promise<TestServer> {
     server.listen(0, '127.0.0.1', () => {
       resolve({
         port: (server.address() as { port: number }).port,
+        io,
         close: () =>
           new Promise<void>((done) => {
             server.close(() => done())

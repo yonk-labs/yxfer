@@ -89,7 +89,8 @@ for (const platform of requested) {
     console.log(`\n${c.bold}Packaging ${label}${suffix}${c.reset}`)
 
     // Target selection lives in electron-builder.yml; these flags pick OS/arch.
-    const argv = ['electron-builder', flag, ...(arch ? [arch] : [])]
+    // Never publish from here (on a tag it would by default): the release job does.
+    const argv = ['electron-builder', flag, ...(arch ? [arch] : []), '--publish', 'never']
     const run = spawnSync('npx', argv, { cwd: root, stdio: 'inherit', shell: true })
 
     if (run.status !== 0) {
