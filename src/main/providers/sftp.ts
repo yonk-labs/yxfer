@@ -1,4 +1,4 @@
-import { mkdir as mkdirLocal, open as openLocal, readFile } from 'node:fs/promises'
+import { mkdir as mkdirLocal, open as openLocal, readFile, rm } from 'node:fs/promises'
 import { basename, dirname as localDirname } from 'node:path'
 import { Client, type FileEntryWithStats, type SFTPWrapper, type Stats } from 'ssh2'
 
@@ -43,22 +43,14 @@ async function copyChunks(
   sftp: SFTPWrapper,
   size: number,
   opts: TransferOptions,
+  halted: Promise<never>,
   copy: (buf: Buffer, position: number, length: number) => Promise<void>
 ): Promise<void> {
   const report = throttledProgress(opts)
   let next = 0
   let done = 0
   let stopped = false
-  // A request sent after the channel closes is never answered (and the channel
-  // still calls itself open), so fail the whole copy rather than await workers.
-  let lost = (): void => {}
-  const closed = new Promise<never>((_, reject) => {
-    lost = () => {
-      stopped = true
-      reject(new Error('Connection lost during transfer'))
-    }
-  })
-  sftp.once('close', lost)
+  halted.catch(() => (stopped = true))
 
   const worker = async (): Promise<void> => {
     const buf = Buffer.allocUnsafe(CHUNK)
@@ -80,18 +72,49 @@ async function copyChunks(
 
   // Settle every worker before returning: the caller closes the files they use.
   const workers = Promise.allSettled(Array.from({ length: IN_FLIGHT }, worker))
-  const results = await Promise.race([workers, closed]).finally(() =>
-    sftp.removeListener('close', lost)
-  )
+  const results = await Promise.race([workers, halted])
   for (const r of results) if (r.status === 'rejected') throw r.reason
   opts.signal?.throwIfAborted()
   if (done !== size) throw new Error('Connection lost during transfer')
   opts.onProgress?.({ bytes: done, total: size })
 }
 
-function openRemote(sftp: SFTPWrapper, path: string, flags: 'r' | 'w'): Promise<Buffer> {
+/**
+ * `promise` rejects when the channel closes or the transfer is cancelled. Race
+ * every remote wait against it: a dead or silent server answers none of them.
+ */
+function interruption(
+  sftp: SFTPWrapper,
+  signal?: AbortSignal
+): { promise: Promise<never>; dispose: () => void } {
+  let dispose = (): void => {}
+  const promise = new Promise<never>((_, reject) => {
+    const lost = (): void => reject(new Error('Connection lost during transfer'))
+    const abort = (): void => reject(signal?.reason)
+    sftp.once('close', lost)
+    signal?.addEventListener('abort', abort)
+    if (signal?.aborted) abort()
+    dispose = () => {
+      sftp.removeListener('close', lost)
+      signal?.removeEventListener('abort', abort)
+    }
+  })
+  promise.catch(() => {}) // it may reject while nothing is racing it
+  return { promise, dispose }
+}
+
+function openRemote(
+  sftp: SFTPWrapper,
+  path: string,
+  flags: 'r' | 'w',
+  signal?: AbortSignal
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    sftp.open(path, flags, (err, handle) => (err ? reject(err) : resolve(handle)))
+    sftp.open(path, flags, (err, handle) => {
+      if (err) return reject(err)
+      if (signal?.aborted) sftp.close(handle, () => {}) // cancelled while opening
+      resolve(handle)
+    })
   })
 }
 
@@ -295,6 +318,8 @@ export class SftpProvider implements Provider {
     this.sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
       client.sftp((err, sftp) => (err ? reject(err) : resolve(sftp)))
     })
+    // ssh2 never answers a request on a closed channel, so stop handing it out.
+    this.sftp.once('close', () => (this.sftp = null))
   }
 
   async disconnect(): Promise<void> {
@@ -411,56 +436,77 @@ export class SftpProvider implements Provider {
 
   async download(remotePath: string, localPath: string, opts: TransferOptions = {}): Promise<void> {
     const sftp = this.conn()
-    const { size } = await this.stat(remotePath)
-    await mkdirLocal(localDirname(localPath), { recursive: true })
-
-    const remote = await openRemote(sftp, remotePath, 'r')
+    const halt = interruption(sftp, opts.signal)
+    const wait = <T>(work: Promise<T>): Promise<T> => Promise.race([work, halt.promise])
     try {
-      const local = await openLocal(localPath, 'w')
+      const { size } = await wait(this.stat(remotePath))
+      await mkdirLocal(localDirname(localPath), { recursive: true })
+      const remote = await wait(openRemote(sftp, remotePath, 'r', opts.signal))
       try {
-        await copyChunks(sftp, size, opts, async (buf, position, length) => {
-          // Servers may return less than asked for, so read until the chunk is full.
-          for (let got = 0; got < length; ) {
-            const n = await readRemote(sftp, remote, buf, got, length - got, position + got)
-            if (!n) throw new Error(`${remotePath} shrank during download`)
-            got += n
-          }
-          await local.write(buf, 0, length, position)
-        })
-      } finally {
+        const local = await openLocal(localPath, 'w')
+        try {
+          await copyChunks(sftp, size, opts, halt.promise, async (buf, position, length) => {
+            // Reads and writes may both come up short, so repeat until the chunk is whole.
+            for (let got = 0; got < length; ) {
+              const n = await readRemote(sftp, remote, buf, got, length - got, position + got)
+              if (!n) throw new Error(`${remotePath} shrank during download`)
+              got += n
+            }
+            for (let put = 0; put < length; ) {
+              const { bytesWritten } = await local.write(buf, put, length - put, position + put)
+              if (!bytesWritten) throw new Error(`Could not write to ${localPath}`)
+              put += bytesWritten
+            }
+          })
+        } catch (err) {
+          await local.close()
+          // Chunks land out of order: a partial file has holes and can look complete.
+          await rm(localPath, { force: true })
+          throw err
+        }
         await local.close()
+      } finally {
+        sftp.close(remote, () => {}) // nothing to lose on a read handle
       }
     } finally {
-      sftp.close(remote, () => {}) // nothing to lose on a read handle
+      halt.dispose()
     }
   }
 
   async upload(localPath: string, remotePath: string, opts: TransferOptions = {}): Promise<void> {
     const sftp = this.conn()
-    const local = await openLocal(localPath, 'r')
+    const halt = interruption(sftp, opts.signal)
+    const wait = <T>(work: Promise<T>): Promise<T> => Promise.race([work, halt.promise])
     try {
-      const { size } = await local.stat()
-      const remote = await openRemote(sftp, remotePath, 'w')
-      const close = (): Promise<void> =>
-        new Promise((resolve, reject) => {
-          sftp.close(remote, (err) => (err ? reject(err) : resolve()))
-        })
+      const local = await openLocal(localPath, 'r')
       try {
-        await copyChunks(sftp, size, opts, async (buf, position, length) => {
-          const { bytesRead } = await local.read(buf, 0, length, position)
-          if (bytesRead !== length) throw new Error(`${localPath} shrank during upload`)
-          await new Promise<void>((resolve, reject) => {
-            sftp.write(remote, buf, 0, length, position, (err) => (err ? reject(err) : resolve()))
+        const { size } = await local.stat()
+        const remote = await wait(openRemote(sftp, remotePath, 'w', opts.signal))
+        const close = (): Promise<void> =>
+          new Promise((resolve, reject) => {
+            sftp.close(remote, (err) => (err ? reject(err) : resolve()))
           })
-        })
-      } catch (err) {
-        close().catch(() => {}) // the copy error is the one worth reporting
-        throw err
+        try {
+          await copyChunks(sftp, size, opts, halt.promise, async (buf, position, length) => {
+            const { bytesRead } = await local.read(buf, 0, length, position)
+            if (bytesRead !== length) throw new Error(`${localPath} shrank during upload`)
+            await new Promise<void>((resolve, reject) => {
+              sftp.write(remote, buf, 0, length, position, (err) =>
+                err ? reject(err) : resolve()
+              )
+            })
+          })
+        } catch (err) {
+          close().catch(() => {}) // the copy error is the one worth reporting
+          throw err
+        }
+        // Some servers only report a failed write (disk full) when the file is closed.
+        await wait(close())
+      } finally {
+        await local.close()
       }
-      // Some servers only report a failed write (disk full) when the file is closed.
-      await close()
     } finally {
-      await local.close()
+      halt.dispose()
     }
   }
 }

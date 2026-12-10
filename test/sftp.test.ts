@@ -1,6 +1,7 @@
 /** Drives the real SFTP provider against an in-process SFTP server. */
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { open as openFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { app } from 'electron'
@@ -290,7 +291,68 @@ export async function runSftpSuite(): Promise<number> {
   await dropDuring('download on a lost connection', (p, onProgress) =>
     p.download('/big3.bin', join(downloadRoot, 'dropped.bin'), { onProgress })
   )
+
+  s.section('Failure edges')
+  const outcomeOf = async (run: Promise<void>): Promise<string> => {
+    let outcome = 'hung'
+    void run.then(
+      () => (outcome = 'resolved'),
+      () => (outcome = 'rejected')
+    )
+    await waitFor(() => outcome !== 'hung', 3000)
+    return outcome
+  }
+  const drop = (p: unknown): void =>
+    (p as { client: { _sock: { destroy(): void } } }).client._sock.destroy()
+
+  // Lost while the local file is still being opened, before any chunk is sent.
+  for (const dir of ['upload', 'download'] as const) {
+    const doomed = await sessions.open(profile.id)
+    const p = sessions.provider(doomed.id)
+    const run =
+      dir === 'upload'
+        ? p.upload(join(localRoot, 'payload.bin'), '/early.bin')
+        : p.download('/big3.bin', join(downloadRoot, 'early.bin'))
+    drop(p)
+    const first = await outcomeOf(run)
+    s.check(`${dir} dropped at the start fails instead of hanging`, first === 'rejected', first)
+    const later = await outcomeOf(
+      dir === 'upload'
+        ? p.upload(join(localRoot, 'payload.bin'), '/later.bin')
+        : p.download('/big3.bin', join(downloadRoot, 'later.bin'))
+    )
+    s.check(`${dir} on a closed channel fails instead of hanging`, later === 'rejected', later)
+    await sessions.close(doomed.id)
+  }
+
+  server.io.delayMs = 60_000 // the server stops answering
+  const stalled = new AbortController()
+  const stuck = outcomeOf(
+    provider.download('/big3.bin', join(downloadRoot, 'stalled.bin'), { signal: stalled.signal })
+  )
+  await new Promise((r) => setTimeout(r, 300))
+  stalled.abort()
+  const cancelled = await stuck
+  s.check('cancel does not wait for a silent server', cancelled === 'rejected', cancelled)
+  s.check('a cancelled download leaves no partial file', !existsSync(join(downloadRoot, 'stalled.bin')))
   server.io.delayMs = 0
+
+  const probe = await openFile(join(localRoot, 'notes.md'), 'r')
+  const handleProto = Object.getPrototypeOf(probe)
+  await probe.close()
+  const realWrite = handleProto.write
+  let shortened = false
+  handleProto.write = function (buf: Buffer, offset: number, length: number, position: number) {
+    const short = !shortened && length > 1
+    shortened = true
+    return realWrite.call(this, buf, offset, short ? length >> 1 : length, position)
+  }
+  await provider.download('/payload.bin', join(downloadRoot, 'short.bin'))
+  handleProto.write = realWrite
+  s.check(
+    'a short local write is completed',
+    shortened && readFileSync(join(downloadRoot, 'short.bin')).equals(bigPayload)
+  )
 
   s.section('Deletion')
   await provider.remove('/incoming/nested', true)
