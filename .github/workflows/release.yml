@@ -46,6 +46,9 @@ jobs:
       - name: Test
         # The suites drive a real Electron main process, so Linux needs a display.
         run: ${{ matrix.os == 'ubuntu-latest' && 'xvfb-run --auto-servernum npm test' || 'npm test' }}
+        env:
+          # Ubuntu runners block the sandbox helper npm installs (not root-owned).
+          ELECTRON_DISABLE_SANDBOX: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
 
       - name: Build installers
         run: node scripts/build-installers.mjs ${{ matrix.platform }}
